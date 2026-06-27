@@ -390,18 +390,20 @@ class TestReadOnlyMode(FrappeAPITestCase):
 		update_site_config("maintenance_mode", 1)
 
 	def test_reads(self):
-		response = self.get(self.resource("ToDo"), {"sid": self.sid})
-		self.assertEqual(response.status_code, 200)
-		self.assertIsInstance(response.json, dict)
-		self.assertIsInstance(response.json["data"], list)
+		with patch_hooks({"before_request": []}):
+			response = self.get(self.resource("ToDo"), {"sid": self.sid})
+			self.assertEqual(response.status_code, 200)
+			self.assertIsInstance(response.json, dict)
+			self.assertIsInstance(response.json["data"], list)
 
 	def test_blocked_writes(self):
-		with suppress_stdout():
-			response = self.post(
-				self.resource("ToDo"), {"description": frappe.mock("paragraph"), "sid": self.sid}
-			)
-		self.assertEqual(response.status_code, 503)
-		self.assertEqual(response.json["exc_type"], "InReadOnlyMode")
+		with patch_hooks({"before_request": []}):
+			with suppress_stdout():
+				response = self.post(
+					self.resource("ToDo"), {"description": "test blocked writes", "sid": self.sid}
+				)
+			self.assertEqual(response.status_code, 503)
+			self.assertEqual(response.json["exc_type"], "InReadOnlyMode")
 
 
 class TestWSGIApp(FrappeAPITestCase):
@@ -539,3 +541,104 @@ def test(*, fail=False, handled=True, message="Failed"):
 @frappe.whitelist(allow_guest=True)
 def test_array(data):
 	return data
+
+
+class TestMaintenanceBypass(FrappeAPITestCase):
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		cls.TEST_BYPASS_USER = "bypass_test@example.com"
+		cls.TEST_REGULAR_USER = "regular_test@example.com"
+
+		# Create the test users if they don't exist
+		for email, roles in [
+			(cls.TEST_BYPASS_USER, ["System Manager"]),
+			(cls.TEST_REGULAR_USER, ["Blogger"]),
+		]:
+			if not frappe.db.exists("User", email):
+				user = frappe.get_doc(
+					{
+						"doctype": "User",
+						"email": email,
+						"first_name": email.split("@")[0],
+						"send_welcome_email": 0,
+					}
+				).insert(ignore_permissions=True)
+				user.add_roles(*roles)
+
+		frappe.db.commit()
+
+	@classmethod
+	def tearDownClass(cls):
+		frappe.db.commit()
+		frappe.delete_doc_if_exists("User", cls.TEST_BYPASS_USER)
+		frappe.delete_doc_if_exists("User", cls.TEST_REGULAR_USER)
+		frappe.db.commit()
+		super().tearDownClass()
+
+	def get_user_sid(self, email):
+		from frappe.auth import CookieManager, LoginManager
+		from frappe.utils import set_request
+
+		# Switch to user and log in to get session id
+		old_session = getattr(frappe.local, "session", None)
+		old_login_manager = getattr(frappe.local, "login_manager", None)
+		old_cookie_manager = getattr(frappe.local, "cookie_manager", None)
+
+		set_request(path="/")
+		frappe.local.cookie_manager = CookieManager()
+		frappe.local.login_manager = LoginManager()
+		frappe.local.login_manager.login_as(email)
+		sid = frappe.session.sid
+
+		# Restore old session variables if any
+		if old_session:
+			frappe.local.session = old_session
+		if old_login_manager:
+			frappe.local.login_manager = old_login_manager
+		if old_cookie_manager:
+			frappe.local.cookie_manager = old_cookie_manager
+
+		return sid
+
+	def test_maintenance_bypass_logic(self):
+		with patch_hooks({"before_request": []}):
+			# Create sids
+			bypass_sid = self.get_user_sid(self.TEST_BYPASS_USER)
+			regular_sid = self.get_user_sid(self.TEST_REGULAR_USER)
+
+			# Enable maintenance mode with reads allowed
+			update_site_config("allow_reads_during_maintenance", 1)
+			update_site_config("maintenance_mode", 1)
+
+			try:
+				# 1. Administrator should be allowed to read
+				res = self.get(self.resource("ToDo"), {"sid": self.sid})
+				self.assertEqual(res.status_code, 200)
+
+				# 2. System Manager (bypass role) should be allowed to read
+				res = self.get(self.resource("ToDo"), {"sid": bypass_sid})
+				self.assertEqual(res.status_code, 200)
+
+				# 3. Regular user (without bypass role) should be blocked (503 / SessionStopped)
+				with suppress_stdout():
+					res = self.get(self.resource("ToDo"), {"sid": regular_sid})
+				self.assertEqual(res.status_code, 503)
+
+				# 4. Administrator/System Manager should be read-only if full_access is False
+				update_site_config("maintenance_bypass_full_access", 0)
+				with suppress_stdout():
+					res = self.post(self.resource("ToDo"), {"description": "test_maint", "sid": bypass_sid})
+				self.assertEqual(res.status_code, 503)
+				self.assertEqual(res.json.get("exc_type"), "InReadOnlyMode")
+
+				# 5. If full_access is enabled, Administrator/System Manager can write
+				update_site_config("maintenance_bypass_full_access", 1)
+				res = self.post(self.resource("ToDo"), {"description": "test_maint_write", "sid": bypass_sid})
+				self.assertEqual(res.status_code, 200)
+
+			finally:
+				# Turn off maintenance mode
+				update_site_config("maintenance_mode", 0)
+				update_site_config("allow_reads_during_maintenance", 0)
+				update_site_config("maintenance_bypass_full_access", 0)

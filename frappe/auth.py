@@ -150,6 +150,23 @@ class LoginManager:
 		self.post_login()
 
 	def post_login(self, session_end: str | None = None, audit_user: str | None = None):
+		if frappe.local.conf.maintenance_mode and frappe.local.conf.allow_reads_during_maintenance:
+			if self.user != "Administrator":
+				bypass_roles = frappe.local.conf.get("maintenance_bypass_roles", ["System Manager"])
+				if isinstance(bypass_roles, str):
+					bypass_roles = [bypass_roles]
+				user_roles = frappe.get_roles(self.user)
+				if not bool(set(bypass_roles) & set(user_roles)):
+					frappe.throw(
+						_("System is under maintenance. Login is not allowed."),
+						frappe.SessionStopped,
+					)
+
+			if self.user == "Administrator" or frappe.local.conf.get("maintenance_bypass_full_access"):
+				from frappe.app import disable_read_only_mode
+
+				disable_read_only_mode()
+
 		self.run_trigger("on_login")
 		validate_ip_address(self.user)
 		self.validate_hour()

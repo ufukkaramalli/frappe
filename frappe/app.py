@@ -205,6 +205,10 @@ def init_request(request):
 	if request.method != "OPTIONS":
 		frappe.local.http_request = HTTPRequest()
 
+	if frappe.local.conf.maintenance_mode and frappe.local.conf.allow_reads_during_maintenance:
+		if not is_maintenance_bypass_allowed():
+			raise frappe.SessionStopped("Session Stopped")
+
 	for before_request_task in frappe.get_hooks("before_request"):
 		frappe.call(before_request_task)
 
@@ -225,6 +229,58 @@ def setup_read_only_mode():
 		frappe.connect_replica()
 	else:
 		frappe.db.begin(read_only=True)
+
+
+def disable_read_only_mode():
+	"""Disable read only mode and switch back to write connection/transaction."""
+	frappe.flags.read_only = False
+
+	primary_db = getattr(frappe.local, "primary_db", None)
+	if primary_db:
+		frappe.local.db = primary_db
+		if hasattr(frappe.local, "replica_db"):
+			delattr(frappe.local, "replica_db")
+		delattr(frappe.local, "primary_db")
+	else:
+		if getattr(frappe, "db", None):
+			frappe.db.commit()
+			frappe.db.begin()
+
+
+def is_maintenance_bypass_allowed():
+	user = frappe.session.user
+	if user == "Administrator":
+		if frappe.local.conf.get("maintenance_bypass_full_access"):
+			disable_read_only_mode()
+		return True
+
+	request = getattr(frappe.local, "request", None)
+	if request:
+		path = request.path
+		if path in ("/login", "/api/method/login", "/api/method/logout") or path.startswith("/assets/"):
+			if path in ("/login", "/api/method/login", "/api/method/logout"):
+				disable_read_only_mode()
+			return True
+
+		cmd = frappe.local.form_dict.get("cmd")
+		if cmd in ("login", "logout"):
+			disable_read_only_mode()
+			return True
+
+	if not user or user == "Guest":
+		return False
+
+	bypass_roles = frappe.local.conf.get("maintenance_bypass_roles", ["System Manager"])
+	if isinstance(bypass_roles, str):
+		bypass_roles = [bypass_roles]
+
+	user_roles = frappe.get_roles(user)
+	if bool(set(bypass_roles) & set(user_roles)):
+		if frappe.local.conf.get("maintenance_bypass_full_access"):
+			disable_read_only_mode()
+		return True
+
+	return False
 
 
 def log_request(request, response):
